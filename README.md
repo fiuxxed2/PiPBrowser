@@ -18,6 +18,14 @@ keep it playing next to other apps' audio.
   home page, settings, bookmarks, history
 - Pull down to refresh, tap link target=_blank opens a new tab
 
+- **Other apps** switch (volume panel): Mix / Quieter / Normal. Uses the web
+  Audio Session API (iOS 16.4+). Experimental. Mix and Quieter may follow the
+  silent switch.
+- Volume boost does not work on HLS streams (a WebKit limitation).
+
+- **Debug Log** (… menu): records play, pause and PiP events. Tap Copy to share
+  it. Has an optional auto-resume switch.
+
 ## Build the IPA (no Mac needed)
 
 1. Put every file from this folder in your GitHub repo (replace the old ones),

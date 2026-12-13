@@ -1,5 +1,6 @@
 import UIKit
 import WebKit
+import AVFoundation
 
 final class BrowserViewController: UIViewController {
 
@@ -14,6 +15,7 @@ final class BrowserViewController: UIViewController {
 
     private var muted = Store.shared.muted
     private var lastNoBoostToast = Date.distantPast
+    private var lastResume = Date.distantPast
 
     // MARK: - UI
 
@@ -40,6 +42,7 @@ final class BrowserViewController: UIViewController {
         view.backgroundColor = .systemBackground
 
         contentController.add(self, name: "frameinfo")
+        contentController.add(self, name: "debuglog")
         rebuildScripts()
         buildUI()
 
@@ -59,11 +62,33 @@ final class BrowserViewController: UIViewController {
         contentController.addUserScript(WKUserScript(source: WebScripts.main,
                                                      injectionTime: .atDocumentStart,
                                                      forMainFrameOnly: false))
+        contentController.addUserScript(WKUserScript(source: audioModeScript,
+                                                     injectionTime: .atDocumentStart,
+                                                     forMainFrameOnly: false))
         if Store.shared.adBlockEnabled {
             contentController.addUserScript(WKUserScript(source: WebScripts.popupBlocker,
                                                          injectionTime: .atDocumentStart,
                                                          forMainFrameOnly: false))
         }
+    }
+
+    private static let audioModes = ["ambient", "transient", "auto"]
+
+    private var audioModeScript: String {
+        let type = Self.audioModes[Store.shared.audioMode]
+        return "try { if (navigator.audioSession) navigator.audioSession.type = '\(type)'; } catch (e) {}"
+    }
+
+    @objc private func audioModeChanged(_ sender: UISegmentedControl) {
+        Store.shared.audioMode = sender.selectedSegmentIndex
+        rebuildScripts()
+        for tab in tabs {
+            tab.webView?.evaluateJavaScript(audioModeScript) { _, _ in }
+            for entry in tab.frames.values {
+                tab.webView?.evaluateJavaScript(audioModeScript, in: entry.frame, in: .page) { _ in }
+            }
+        }
+        toast("Reload the page, then press play")
     }
 
     private func setupAdBlock(then completion: @escaping () -> Void) {
@@ -139,7 +164,14 @@ final class BrowserViewController: UIViewController {
         header.axis = .horizontal
         header.distribution = .fill
 
-        let stack = UIStackView(arrangedSubviews: [header, boostSlider])
+        let modeLabel = UILabel()
+        modeLabel.text = "Other apps"
+        modeLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        let modeControl = UISegmentedControl(items: ["Mix", "Quieter", "Normal"])
+        modeControl.selectedSegmentIndex = Store.shared.audioMode
+        modeControl.addTarget(self, action: #selector(audioModeChanged(_:)), for: .valueChanged)
+
+        let stack = UIStackView(arrangedSubviews: [header, boostSlider, modeLabel, modeControl])
         stack.axis = .vertical
         stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -272,10 +304,16 @@ final class BrowserViewController: UIViewController {
             self?.toast(Store.shared.autoPiPEnabled ? "Auto-PiP on" : "Auto-PiP off")
         }
 
+        let debug = UIAction(title: "Debug Log",
+                             image: UIImage(systemName: "ladybug")) { [weak self] _ in
+            self?.present(UINavigationController(rootViewController: DebugLogViewController()),
+                          animated: true)
+        }
+
         return [
             UIMenu(options: .displayInline, children: [bookmark, library]),
             UIMenu(options: .displayInline, children: [newTabAction, home, setHome]),
-            UIMenu(options: .displayInline, children: [embed, adBlock, autoPiP])
+            UIMenu(options: .displayInline, children: [embed, adBlock, autoPiP, debug])
         ]
     }
 
@@ -599,6 +637,25 @@ final class BrowserViewController: UIViewController {
         }
     }
 
+    // MARK: - Debug log / auto-resume
+
+    private func handleVideoEvent(_ text: String, from message: WKScriptMessage) {
+        DebugLog.add(text)
+        guard text.hasPrefix("pause"), Store.shared.autoResume,
+              UIApplication.shared.applicationState != .active,
+              Date().timeIntervalSince(lastResume) > 10,
+              let wv = message.webView else { return }
+        let frame = message.frameInfo
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak wv] in
+            // Only when another app is making sound, and at most once every 10 seconds,
+            // so pressing pause a second time still works.
+            guard AVAudioSession.sharedInstance().isOtherAudioPlaying else { return }
+            self?.lastResume = Date()
+            DebugLog.add("auto-resume tried")
+            wv?.evaluateJavaScript("window.__resume && window.__resume()", in: frame, in: .page) { _ in }
+        }
+    }
+
     // MARK: - App lifecycle
 
     @objc private func appWillResignActive() {
@@ -665,6 +722,10 @@ extension BrowserViewController: UITextFieldDelegate {
 extension BrowserViewController: WKScriptMessageHandler {
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage) {
+        if message.name == "debuglog", let text = message.body as? String {
+            handleVideoEvent(text, from: message)
+            return
+        }
         guard message.name == "frameinfo",
               let body = message.body as? [String: Any],
               let wv = message.webView,
@@ -729,7 +790,14 @@ extension BrowserViewController: WKNavigationDelegate, WKUIDelegate {
             decisionHandler(.allow)
             return
         }
-        if [HomePage.scheme, "http", "https", "about", "blob", "data", "file", "javascript"].contains(scheme) {
+        if ["http", "https"].contains(scheme) {
+            // "allow" + 2 is WebKit's unlisted "load here, don't hand off to another app".
+            // Fine for a sideloaded app; the App Store might reject it.
+            let stayInApp = WKNavigationActionPolicy(rawValue: WKNavigationActionPolicy.allow.rawValue + 2)
+            decisionHandler(stayInApp ?? .allow)
+            return
+        }
+        if [HomePage.scheme, "about", "blob", "data", "file", "javascript"].contains(scheme) {
             decisionHandler(.allow)
             return
         }

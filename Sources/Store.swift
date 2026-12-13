@@ -78,6 +78,17 @@ final class Store {
         set { defaults.set(newValue, forKey: "muted") }
     }
 
+    /// 0 = mix with other apps, 1 = make other apps quieter, 2 = iOS default.
+    var audioMode: Int {
+        get { min(max(defaults.integer(forKey: "audioMode"), 0), 2) }
+        set { defaults.set(newValue, forKey: "audioMode") }
+    }
+
+    var autoResume: Bool {
+        get { defaults.bool(forKey: "autoResume") }
+        set { defaults.set(newValue, forKey: "autoResume") }
+    }
+
     func addHistory(title: String, url: String) {
         var items = history
         if let first = items.first, first.url == url { return }

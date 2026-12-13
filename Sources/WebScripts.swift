@@ -133,6 +133,35 @@ enum WebScripts {
         return 'unsupported';
       };
 
+      // Debug log: tell the app what happens to each video.
+      var lastPaused = null;
+      function log(text) {
+        try { window.webkit.messageHandlers.debuglog.postMessage(text); } catch (e) {}
+      }
+      function sessionInfo() {
+        var s = navigator.audioSession;
+        return s ? 'session=' + s.type + (s.state ? '/' + s.state : '') : 'session=unsupported';
+      }
+      ['play', 'pause', 'ended', 'webkitpresentationmodechanged'].forEach(function (name) {
+        document.addEventListener(name, function (e) {
+          var v = e.target;
+          if (!v || v.tagName !== 'VIDEO') return;
+          if (name === 'pause') lastPaused = v;
+          var extra = name === 'webkitpresentationmodechanged' ? ':' + v.webkitPresentationMode : '';
+          log(name + extra + ' muted=' + v.muted + ' ' + sessionInfo());
+        }, true);
+      });
+      if (navigator.audioSession && navigator.audioSession.addEventListener) {
+        navigator.audioSession.addEventListener('statechange', function () {
+          if (videos().length) log('statechange ' + sessionInfo());
+        });
+      }
+      window.__resume = function () {
+        if (!lastPaused || !lastPaused.paused || lastPaused.ended) return;
+        var p = lastPaused.play();
+        if (p && p.catch) p.catch(function (e) { log('resume failed: ' + e.name); });
+      };
+
       setInterval(report, 1000);
       document.addEventListener('play', report, true);
       document.addEventListener('pause', report, true);

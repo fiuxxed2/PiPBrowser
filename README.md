@@ -1,37 +1,43 @@
 # PiP Browser
 
-A tiny iPhone browser that can pop any web video into Picture-in-Picture and
-keeps it playing alongside other apps' audio (mix-with-others audio session).
+A small iPhone browser that can pop any web video into Picture-in-Picture and
+keep it playing next to other apps' audio.
+
+## Features
+
+- **PiP button** (works inside embedded players too)
+- **Auto-PiP** when you leave the app while a video is playing
+- **Tabs** with a visual switcher (tap the number box)
+- **Bookmarks + history** (… menu > Bookmarks & History)
+- **Popup + ad blocker** (blocks known ad networks, script popups, app-store hijacks)
+- **Mute** button for the video
+- **Volume boost** slider (0-300%), remembered per website
+- **Home page** (… menu > Set Current Page as Home)
+- **Remembers everything**: open tabs, active tab, boost per site, mute,
+  home page, settings, bookmarks, history
+- Pull down to refresh, tap link target=_blank opens a new tab
 
 ## Build the IPA (no Mac needed)
 
-1. Make a free GitHub account and create a new repository.
-2. Upload everything from this folder to the repo, including the hidden
-   `.github` folder (drag the whole contents onto the repo page).
-   If `.github` won't upload: Add file > Create new file, name it
-   `.github/workflows/build.yml`, and paste in the contents of that file.
-3. Open the repo's **Actions** tab, pick **Build IPA**, press **Run workflow**.
-4. When it turns green (a few minutes), open the run and download the
-   **PiPBrowser-ipa** artifact. Unzip it to get `PiPBrowser.ipa`.
+1. Put every file from this folder in your GitHub repo (replace the old ones),
+   including the hidden `.github` folder.
+2. Actions tab > **Build IPA** > **Run workflow**.
+3. When it's green, open the run's **Summary** page, scroll to **Artifacts**,
+   download **PiPBrowser-ipa**, unzip to get `PiPBrowser.ipa`.
 
 ## Install
 
-1. Open Sideloadly, plug in the iPhone.
-2. Sign in with the NEW Apple ID (app-specific password if it asks for 2FA).
-3. Drag in `PiPBrowser.ipa` and press Start.
-4. On the phone: Settings > General > VPN & Device Management > Trust.
-   If asked, enable Developer Mode (Settings > Privacy & Security).
+Sideloadly: plug in the iPhone, sign in with your Apple ID, drag in the IPA,
+Start. Then Settings > General > VPN & Device Management > Trust.
 
-## Use
+## Notes / known limits
 
-- Browse to a video page and press play.
-- Tap **PiP** in the bottom bar.
-- If nothing happens and the player is an embedded iframe, tap **Embed**
-  (loads the player on its own), press play, then tap **PiP**.
-- Fullscreen then swipe home also works for auto-PiP.
-
-## Notes
-
-- DRM video (Netflix, Disney+, etc.) may not PiP.
-- iOS only allows one PiP window at a time.
-- Free Apple IDs: installs expire after 7 days, then reinstall.
+- Volume boost uses Web Audio. It can't work on a few videos (the app tells
+  you) and DRM video (Netflix etc.) won't PiP or boost.
+- Boost can't change *other* apps' volume. Lower your phone volume for the
+  other app, then boost the PiP video.
+- Auto-PiP triggers when the app becomes inactive, so pulling down
+  Notification/Control Center while a video plays can also start PiP.
+  Turn it off in the … menu if that bugs you.
+- iOS allows one PiP window at a time.
+- Free Apple IDs: installs expire after 7 days, reinstall to refresh.

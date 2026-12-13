@@ -1,210 +1,435 @@
 import UIKit
 import WebKit
 
-final class BrowserViewController: UIViewController,
-                                   WKNavigationDelegate,
-                                   WKUIDelegate,
-                                   WKScriptMessageHandler,
-                                   UITextFieldDelegate {
+final class BrowserViewController: UIViewController {
 
-    private struct FrameEntry {
-        let frame: WKFrameInfo
-        let videos: Int
-        let playing: Int
-    }
+    // MARK: - State
 
-    private var webView: WKWebView!
+    private var tabs: [Tab] = [Tab(urlString: "")]
+    private var activeIndex = 0
+    private var activeTab: Tab { tabs[activeIndex] }
+
+    private let contentController = WKUserContentController()
+    private var adRuleList: WKContentRuleList?
+
+    private var muted = Store.shared.muted
+    private var lastNoBoostToast = Date.distantPast
+
+    // MARK: - UI
+
     private let urlField = UITextField()
+    private let progressView = UIProgressView(progressViewStyle: .bar)
+    private let container = UIView()
     private let toolbar = UIToolbar()
-    private var frames: [String: FrameEntry] = [:]
-    private var urlObservation: NSKeyValueObservation?
+    private let tabsButton = UIButton(type: .system)
+    private var backItem: UIBarButtonItem!
+    private var forwardItem: UIBarButtonItem!
+    private var muteItem: UIBarButtonItem!
 
-    // MARK: - Injected into EVERY frame (including cross-origin embeds)
+    private let boostPanel = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    private let boostSlider = UISlider()
+    private let boostLabel = UILabel()
 
-    private static let injectedJS = #"""
-    (function () {
-      if (window.__pipInstalled) return;
-      window.__pipInstalled = true;
-
-      try {
-        Object.defineProperty(HTMLVideoElement.prototype, 'disablePictureInPicture', {
-          get: function () { return false; },
-          set: function () {},
-          configurable: true
-        });
-      } catch (e) {}
-
-      function fix(v) {
-        try {
-          v.removeAttribute('disablepictureinpicture');
-          v.removeAttribute('disableremoteplayback');
-        } catch (e) {}
-      }
-
-      function videos() {
-        return Array.prototype.slice.call(document.querySelectorAll('video'));
-      }
-
-      var lastSig = '';
-      function report() {
-        var vs = videos();
-        vs.forEach(fix);
-        var playing = vs.filter(function (v) { return !v.paused && !v.ended; }).length;
-        var sig = vs.length + ':' + playing;
-        if (sig === lastSig) return;
-        lastSig = sig;
-        try {
-          window.webkit.messageHandlers.frameinfo.postMessage({ videos: vs.length, playing: playing });
-        } catch (e) {}
-      }
-
-      window.__enterPiP = function () {
-        var vs = videos();
-        if (!vs.length) return 'none';
-        function score(v) { return (v.paused ? 0 : 1e9) + v.offsetWidth * v.offsetHeight; }
-        vs.sort(function (a, b) { return score(b) - score(a); });
-        var v = vs[0];
-        fix(v);
-        try {
-          if (v.webkitSetPresentationMode) {
-            v.webkitSetPresentationMode('picture-in-picture');
-            return 'ok';
-          }
-          if (v.requestPictureInPicture) {
-            v.requestPictureInPicture();
-            return 'ok';
-          }
-        } catch (e) {
-          return 'error: ' + e;
-        }
-        return 'unsupported';
-      };
-
-      setInterval(report, 1000);
-      document.addEventListener('play', report, true);
-      document.addEventListener('pause', report, true);
-      document.addEventListener('DOMContentLoaded', report);
-    })();
-    """#
-
-    // MARK: - Setup
+    // MARK: - Lifecycle
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
 
-        let config = WKWebViewConfiguration()
-        config.allowsInlineMediaPlayback = true
-        config.allowsPictureInPictureMediaPlayback = true
-        config.allowsAirPlayForMediaPlayback = true
-        config.mediaTypesRequiringUserActionForPlayback = []
-        config.applicationNameForUserAgent = "Version/17.0 Mobile/15E148 Safari/604.1"
+        contentController.add(self, name: "frameinfo")
+        rebuildScripts()
+        buildUI()
 
-        let ucc = WKUserContentController()
-        ucc.add(self, name: "frameinfo")
-        ucc.addUserScript(WKUserScript(source: BrowserViewController.injectedJS,
-                                       injectionTime: .atDocumentStart,
-                                       forMainFrameOnly: false))
-        config.userContentController = ucc
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(appWillResignActive),
+                       name: UIApplication.willResignActiveNotification, object: nil)
+        nc.addObserver(self, selector: #selector(appDidEnterBackground),
+                       name: UIApplication.didEnterBackgroundNotification, object: nil)
 
-        webView = WKWebView(frame: .zero, configuration: config)
-        webView.navigationDelegate = self
-        webView.uiDelegate = self
-        webView.allowsBackForwardNavigationGestures = true
+        setupAdBlock { [weak self] in
+            self?.restoreSession()
+        }
+    }
 
-        urlField.borderStyle = .roundedRect
+    private func rebuildScripts() {
+        contentController.removeAllUserScripts()
+        contentController.addUserScript(WKUserScript(source: WebScripts.main,
+                                                     injectionTime: .atDocumentStart,
+                                                     forMainFrameOnly: false))
+        if Store.shared.adBlockEnabled {
+            contentController.addUserScript(WKUserScript(source: WebScripts.popupBlocker,
+                                                         injectionTime: .atDocumentStart,
+                                                         forMainFrameOnly: false))
+        }
+    }
+
+    private func setupAdBlock(then completion: @escaping () -> Void) {
+        guard Store.shared.adBlockEnabled else {
+            completion()
+            return
+        }
+        AdBlock.compile { [weak self] list in
+            self?.adRuleList = list
+            if let list = list { self?.contentController.add(list) }
+            completion()
+        }
+    }
+
+    private func setAdBlock(_ on: Bool) {
+        Store.shared.adBlockEnabled = on
+        rebuildScripts()
+        contentController.removeAllContentRuleLists()
+        if on {
+            if let list = adRuleList {
+                contentController.add(list)
+            } else {
+                AdBlock.compile { [weak self] list in
+                    self?.adRuleList = list
+                    if let list = list { self?.contentController.add(list) }
+                }
+            }
+        }
+        toast(on ? "Blocker on. Reload the page." : "Blocker off. Reload the page.")
+    }
+
+    // MARK: - UI construction
+
+    private func buildUI() {
+        // URL field
+        urlField.backgroundColor = .secondarySystemBackground
+        urlField.layer.cornerRadius = 12
+        urlField.font = .systemFont(ofSize: 16)
+        urlField.textAlignment = .center
         urlField.placeholder = "Search or enter website"
         urlField.keyboardType = .webSearch
         urlField.autocapitalizationType = .none
         urlField.autocorrectionType = .no
         urlField.returnKeyType = .go
         urlField.clearButtonMode = .whileEditing
+        urlField.leftView = UIView(frame: CGRect(x: 0, y: 0, width: 12, height: 1))
+        urlField.leftViewMode = .always
         urlField.delegate = self
 
-        let back = UIBarButtonItem(image: UIImage(systemName: "chevron.backward"),
-                                   style: .plain, target: self, action: #selector(goBack))
-        let forward = UIBarButtonItem(image: UIImage(systemName: "chevron.forward"),
-                                      style: .plain, target: self, action: #selector(goForward))
-        let reload = UIBarButtonItem(barButtonSystemItem: .refresh,
-                                     target: self, action: #selector(reloadPage))
-        let flex = UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil)
-        let embed = UIBarButtonItem(title: "Embed", style: .plain,
-                                    target: self, action: #selector(openEmbed))
-        let pip = UIBarButtonItem(title: "PiP", style: .done,
-                                  target: self, action: #selector(enterPiP))
-        toolbar.items = [back, forward, reload, flex, embed, pip]
+        progressView.isHidden = true
 
-        [urlField, webView, toolbar].forEach {
+        // Bottom toolbar
+        backItem = UIBarButtonItem(image: UIImage(systemName: "chevron.backward"),
+                                   style: .plain, target: self, action: #selector(goBack))
+        forwardItem = UIBarButtonItem(image: UIImage(systemName: "chevron.forward"),
+                                      style: .plain, target: self, action: #selector(goForward))
+
+        tabsButton.setTitle("1", for: .normal)
+        tabsButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .bold)
+        tabsButton.layer.borderWidth = 1.6
+        tabsButton.layer.borderColor = UIColor.systemBlue.cgColor
+        tabsButton.layer.cornerRadius = 7
+        tabsButton.translatesAutoresizingMaskIntoConstraints = false
+        tabsButton.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        tabsButton.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        tabsButton.addTarget(self, action: #selector(showTabs), for: .touchUpInside)
+        let tabsItem = UIBarButtonItem(customView: tabsButton)
+
+        let boostItem = UIBarButtonItem(image: UIImage(systemName: "slider.horizontal.3"),
+                                        style: .plain, target: self, action: #selector(toggleBoostPanel))
+        muteItem = UIBarButtonItem(image: muteImage(), style: .plain,
+                                   target: self, action: #selector(toggleMute))
+        let pipItem = UIBarButtonItem(title: "PiP", style: .done,
+                                      target: self, action: #selector(pipTapped))
+        let moreItem = UIBarButtonItem(image: UIImage(systemName: "ellipsis.circle"),
+                                       menu: makeMenu())
+
+        func flex() -> UIBarButtonItem {
+            UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil)
+        }
+        toolbar.items = [backItem, flex(), forwardItem, flex(), tabsItem, flex(),
+                         boostItem, flex(), muteItem, flex(), pipItem, flex(), moreItem]
+
+        // Boost panel
+        boostPanel.layer.cornerRadius = 16
+        boostPanel.clipsToBounds = true
+        boostPanel.isHidden = true
+
+        boostLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
+        boostLabel.text = "Volume boost: 100%"
+        boostLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let resetButton = UIButton(type: .system)
+        resetButton.setTitle("Reset", for: .normal)
+        resetButton.addTarget(self, action: #selector(resetBoost), for: .touchUpInside)
+
+        boostSlider.minimumValue = 0
+        boostSlider.maximumValue = 3
+        boostSlider.value = 1
+        boostSlider.addTarget(self, action: #selector(boostChanged), for: .valueChanged)
+
+        let header = UIStackView(arrangedSubviews: [boostLabel, resetButton])
+        header.axis = .horizontal
+        header.distribution = .fill
+
+        let stack = UIStackView(arrangedSubviews: [header, boostSlider])
+        stack.axis = .vertical
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        boostPanel.contentView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: boostPanel.contentView.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: boostPanel.contentView.bottomAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: boostPanel.contentView.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: boostPanel.contentView.trailingAnchor, constant: -16)
+        ])
+
+        // Layout
+        [urlField, progressView, container, toolbar, boostPanel].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview($0)
         }
-
         let g = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
             urlField.topAnchor.constraint(equalTo: g.topAnchor, constant: 6),
-            urlField.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 10),
-            urlField.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -10),
-            urlField.heightAnchor.constraint(equalToConstant: 38),
+            urlField.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 12),
+            urlField.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -12),
+            urlField.heightAnchor.constraint(equalToConstant: 40),
 
-            webView.topAnchor.constraint(equalTo: urlField.bottomAnchor, constant: 6),
-            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            webView.bottomAnchor.constraint(equalTo: toolbar.topAnchor),
+            progressView.topAnchor.constraint(equalTo: urlField.bottomAnchor, constant: 4),
+            progressView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            progressView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            progressView.heightAnchor.constraint(equalToConstant: 2),
+
+            container.topAnchor.constraint(equalTo: progressView.bottomAnchor),
+            container.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            container.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            container.bottomAnchor.constraint(equalTo: toolbar.topAnchor),
 
             toolbar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             toolbar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            toolbar.bottomAnchor.constraint(equalTo: g.bottomAnchor)
+            toolbar.bottomAnchor.constraint(equalTo: g.bottomAnchor),
+
+            boostPanel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            boostPanel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            boostPanel.bottomAnchor.constraint(equalTo: toolbar.topAnchor, constant: -8)
         ])
-
-        urlObservation = webView.observe(\.url, options: [.new]) { [weak self] wv, _ in
-            guard let self = self, !self.urlField.isFirstResponder else { return }
-            self.urlField.text = wv.url?.absoluteString
-        }
-
-        load("https://www.google.com")
     }
 
-    // MARK: - Actions
-
-    @objc private func goBack() { webView.goBack() }
-    @objc private func goForward() { webView.goForward() }
-    @objc private func reloadPage() { webView.reload() }
-
-    @objc private func enterPiP() {
-        let entries = Array(frames.values)
-        if entries.isEmpty {
-            toast("No video found. Start playing it first.")
-            return
-        }
-        let active = entries.filter { $0.playing > 0 }
-        let targets = active.isEmpty ? entries : active
-        let js = "window.__enterPiP ? window.__enterPiP() : 'no-script'"
-        for entry in targets {
-            webView.evaluateJavaScript(js, in: entry.frame, in: .page) { _ in }
-        }
+    private func muteImage() -> UIImage? {
+        UIImage(systemName: muted ? "speaker.slash.fill" : "speaker.fill")
     }
 
-    /// Fallback: load the biggest embedded player (iframe) as its own page.
-    @objc private func openEmbed() {
-        let js = """
-        (function(){
-          var f = [].slice.call(document.querySelectorAll('iframe'))
-            .sort(function(a,b){ return b.offsetWidth*b.offsetHeight - a.offsetWidth*a.offsetHeight; })[0];
-          return (f && f.src) ? f.src : '';
-        })()
-        """
-        webView.evaluateJavaScript(js) { [weak self] result, _ in
-            if let s = result as? String, !s.isEmpty, let url = URL(string: s) {
-                self?.webView.load(URLRequest(url: url))
-            } else {
-                self?.toast("No embedded player found")
+    // MARK: - More menu
+
+    private func makeMenu() -> UIMenu {
+        let deferred = UIDeferredMenuElement.uncached { [weak self] completion in
+            completion(self?.menuElements() ?? [])
+        }
+        return UIMenu(children: [deferred])
+    }
+
+    private func menuElements() -> [UIMenuElement] {
+        let url = currentURLString
+        let isBookmarked = Store.shared.bookmarks.contains { $0.url == url }
+
+        let bookmark = UIAction(title: isBookmarked ? "Remove Bookmark" : "Add Bookmark",
+                                image: UIImage(systemName: isBookmarked ? "bookmark.slash" : "bookmark")) { [weak self] _ in
+            self?.toggleBookmark()
+        }
+        let library = UIAction(title: "Bookmarks & History",
+                               image: UIImage(systemName: "book")) { [weak self] _ in
+            self?.showLibrary()
+        }
+        let newTabAction = UIAction(title: "New Tab",
+                                    image: UIImage(systemName: "plus.square")) { [weak self] _ in
+            self?.newTab()
+        }
+        let home = UIAction(title: "Go Home",
+                            image: UIImage(systemName: "house")) { [weak self] _ in
+            self?.navigate(to: Store.shared.homeURL)
+        }
+        let setHome = UIAction(title: "Set Current Page as Home",
+                               image: UIImage(systemName: "house.fill")) { [weak self] _ in
+            guard let self = self else { return }
+            Store.shared.homeURL = self.currentURLString
+            self.toast("Home page saved")
+        }
+        let embed = UIAction(title: "Open Embedded Player",
+                             image: UIImage(systemName: "rectangle.on.rectangle")) { [weak self] _ in
+            self?.openEmbed()
+        }
+        let adBlock = UIAction(title: "Ad & Popup Blocker",
+                               state: Store.shared.adBlockEnabled ? .on : .off) { [weak self] _ in
+            self?.setAdBlock(!Store.shared.adBlockEnabled)
+        }
+        let autoPiP = UIAction(title: "Auto-PiP When Leaving App",
+                               state: Store.shared.autoPiPEnabled ? .on : .off) { [weak self] _ in
+            Store.shared.autoPiPEnabled.toggle()
+            self?.toast(Store.shared.autoPiPEnabled ? "Auto-PiP on" : "Auto-PiP off")
+        }
+
+        return [
+            UIMenu(options: .displayInline, children: [bookmark, library]),
+            UIMenu(options: .displayInline, children: [newTabAction, home, setHome]),
+            UIMenu(options: .displayInline, children: [embed, adBlock, autoPiP])
+        ]
+    }
+
+    private func toggleBookmark() {
+        var list = Store.shared.bookmarks
+        let url = currentURLString
+        if let i = list.firstIndex(where: { $0.url == url }) {
+            list.remove(at: i)
+            toast("Bookmark removed")
+        } else {
+            list.insert(Bookmark(title: activeTab.displayTitle, url: url), at: 0)
+            toast("Bookmarked")
+        }
+        Store.shared.bookmarks = list
+    }
+
+    private func showLibrary() {
+        let vc = BookmarksViewController()
+        vc.onOpen = { [weak self] url in self?.navigate(to: url) }
+        present(UINavigationController(rootViewController: vc), animated: true)
+    }
+
+    // MARK: - Tabs
+
+    private var currentURLString: String {
+        activeTab.webView?.url?.absoluteString ?? activeTab.urlString
+    }
+
+    private func isActive(_ tab: Tab) -> Bool {
+        tabs.indices.contains(activeIndex) && tabs[activeIndex] === tab
+    }
+
+    private func restoreSession() {
+        if let s = Store.shared.session, !s.tabs.isEmpty {
+            tabs = s.tabs.map { Tab(urlString: $0.url.isEmpty ? Store.shared.homeURL : $0.url, title: $0.title) }
+            activeIndex = min(max(s.activeIndex, 0), tabs.count - 1)
+        } else {
+            tabs = [Tab(urlString: Store.shared.homeURL)]
+            activeIndex = 0
+        }
+        showActiveTab()
+    }
+
+    private func saveSession() {
+        guard !tabs.isEmpty, tabs.contains(where: { !$0.urlString.isEmpty }) else { return }
+        let saved = tabs.map {
+            SavedTab(url: $0.webView?.url?.absoluteString ?? $0.urlString, title: $0.title)
+        }
+        Store.shared.session = SavedSession(tabs: saved, activeIndex: activeIndex)
+    }
+
+    private func newTab(urlString: String? = nil) {
+        let tab = Tab(urlString: urlString ?? Store.shared.homeURL)
+        tabs.append(tab)
+        activeIndex = tabs.count - 1
+        showActiveTab()
+    }
+
+    private func makeConfiguration() -> WKWebViewConfiguration {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.allowsPictureInPictureMediaPlayback = true
+        config.allowsAirPlayForMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.applicationNameForUserAgent = "Version/17.0 Mobile/15E148 Safari/604.1"
+        config.userContentController = contentController
+        return config
+    }
+
+    @discardableResult
+    private func ensureWebView(for tab: Tab) -> WKWebView {
+        if let existing = tab.webView { return existing }
+        let wv = WKWebView(frame: .zero, configuration: makeConfiguration())
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        wv.allowsBackForwardNavigationGestures = true
+
+        let refresh = UIRefreshControl()
+        refresh.addTarget(self, action: #selector(pullToRefresh), for: .valueChanged)
+        wv.scrollView.refreshControl = refresh
+
+        tab.webView = wv
+        observe(tab, wv)
+        if let url = tab.pendingURL {
+            wv.load(URLRequest(url: url))
+            tab.pendingURL = nil
+        }
+        return wv
+    }
+
+    private func observe(_ tab: Tab, _ wv: WKWebView) {
+        let urlObs = wv.observe(\.url) { [weak self, weak tab] webView, _ in
+            guard let self = self, let tab = tab else { return }
+            if let s = webView.url?.absoluteString { tab.urlString = s }
+            if self.isActive(tab) {
+                self.updateURLField()
+                self.syncBoostUI()
             }
         }
+        let titleObs = wv.observe(\.title) { [weak tab] webView, _ in
+            tab?.title = webView.title ?? ""
+        }
+        let progressObs = wv.observe(\.estimatedProgress) { [weak self, weak tab] webView, _ in
+            guard let self = self, let tab = tab, self.isActive(tab) else { return }
+            let p = Float(webView.estimatedProgress)
+            self.progressView.setProgress(p, animated: true)
+            self.progressView.isHidden = p >= 1
+        }
+        let backObs = wv.observe(\.canGoBack) { [weak self, weak tab] _, _ in
+            guard let self = self, let tab = tab, self.isActive(tab) else { return }
+            self.updateNavButtons()
+        }
+        let fwdObs = wv.observe(\.canGoForward) { [weak self, weak tab] _, _ in
+            guard let self = self, let tab = tab, self.isActive(tab) else { return }
+            self.updateNavButtons()
+        }
+        tab.observations = [urlObs, titleObs, progressObs, backObs, fwdObs]
     }
 
-    // MARK: - Loading
+    private func showActiveTab() {
+        container.subviews.forEach { $0.removeFromSuperview() }
+        let wv = ensureWebView(for: activeTab)
+        wv.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(wv)
+        NSLayoutConstraint.activate([
+            wv.topAnchor.constraint(equalTo: container.topAnchor),
+            wv.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            wv.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            wv.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+        ])
+        progressView.isHidden = wv.estimatedProgress >= 1
+        progressView.setProgress(Float(wv.estimatedProgress), animated: false)
+        boostPanel.isHidden = true
+        refreshChrome()
+        saveSession()
+    }
 
-    private func load(_ input: String) {
+    private func refreshChrome() {
+        tabsButton.setTitle("\(tabs.count)", for: .normal)
+        updateURLField()
+        updateNavButtons()
+        syncBoostUI()
+        muteItem.image = muteImage()
+    }
+
+    private func updateNavButtons() {
+        backItem.isEnabled = activeTab.webView?.canGoBack ?? false
+        forwardItem.isEnabled = activeTab.webView?.canGoForward ?? false
+    }
+
+    private func displayString(for s: String) -> String {
+        guard let u = URL(string: s), let host = u.host else { return s }
+        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
+
+    private func updateURLField() {
+        guard !urlField.isEditing else { return }
+        urlField.text = displayString(for: currentURLString)
+    }
+
+    // MARK: - Navigation
+
+    private func navigate(to input: String) {
         let t = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
 
@@ -220,52 +445,157 @@ final class BrowserViewController: UIViewController,
             url = c.url
         }
         if let url = url {
-            webView.load(URLRequest(url: url))
+            let wv = ensureWebView(for: activeTab)
+            wv.load(URLRequest(url: url))
         }
     }
 
-    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
-        textField.resignFirstResponder()
-        load(textField.text ?? "")
+    @objc private func goBack() { activeTab.webView?.goBack() }
+    @objc private func goForward() { activeTab.webView?.goForward() }
+    @objc private func pullToRefresh() { activeTab.webView?.reload() }
+
+    @objc private func showTabs() {
+        boostPanel.isHidden = true
+        urlField.resignFirstResponder()
+        let presentSwitcher: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            let vc = TabSwitcherViewController()
+            vc.delegate = self
+            vc.modalPresentationStyle = .fullScreen
+            vc.modalTransitionStyle = .crossDissolve
+            self.present(vc, animated: true)
+        }
+        let tab = activeTab
+        if let wv = tab.webView {
+            wv.takeSnapshot(with: nil) { image, _ in
+                tab.snapshot = image
+                presentSwitcher()
+            }
+        } else {
+            presentSwitcher()
+        }
+    }
+
+    /// Fallback: load the biggest embedded player (iframe) as its own page.
+    private func openEmbed() {
+        let js = """
+        (function(){
+          var f = [].slice.call(document.querySelectorAll('iframe'))
+            .sort(function(a,b){ return b.offsetWidth*b.offsetHeight - a.offsetWidth*a.offsetHeight; })[0];
+          return (f && f.src) ? f.src : '';
+        })()
+        """
+        activeTab.webView?.evaluateJavaScript(js) { [weak self] result, _ in
+            if let s = result as? String, !s.isEmpty, let url = URL(string: s) {
+                self?.activeTab.webView?.load(URLRequest(url: url))
+            } else {
+                self?.toast("No embedded player found")
+            }
+        }
+    }
+
+    // MARK: - PiP / mute / boost
+
+    @objc private func pipTapped() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if !triggerPiP(onlyPlaying: false) {
+            toast("No video found. Start playing it first.")
+        }
+    }
+
+    @discardableResult
+    private func triggerPiP(onlyPlaying: Bool) -> Bool {
+        guard tabs.indices.contains(activeIndex) else { return false }
+        let tab = activeTab
+        let entries = Array(tab.frames.values)
+        let playing = entries.filter { $0.playing > 0 }
+        let targets = onlyPlaying ? playing : (playing.isEmpty ? entries : playing)
+        if targets.isEmpty { return false }
+        let js = "window.__enterPiP ? window.__enterPiP() : 'no-script'"
+        for entry in targets {
+            tab.webView?.evaluateJavaScript(js, in: entry.frame, in: .page) { _ in }
+        }
         return true
     }
 
-    // MARK: - WKScriptMessageHandler
+    @objc private func toggleMute() {
+        muted.toggle()
+        Store.shared.muted = muted
+        muteItem.image = muteImage()
+        pushState(to: activeTab, reportFailure: false)
+        toast(muted ? "Video muted" : "Video unmuted")
+    }
 
-    func userContentController(_ userContentController: WKUserContentController,
-                               didReceive message: WKScriptMessage) {
-        guard message.name == "frameinfo",
-              let body = message.body as? [String: Any] else { return }
-        let videos = body["videos"] as? Int ?? 0
-        let playing = body["playing"] as? Int ?? 0
-        let frame = message.frameInfo
-        let key = "\(frame.isMainFrame)|\(frame.request.url?.absoluteString ?? "")"
-        if videos > 0 {
-            frames[key] = FrameEntry(frame: frame, videos: videos, playing: playing)
-        } else {
-            frames.removeValue(forKey: key)
+    @objc private func toggleBoostPanel() {
+        urlField.resignFirstResponder()
+        syncBoostUI()
+        boostPanel.isHidden.toggle()
+    }
+
+    @objc private func boostChanged() {
+        var v = Double(boostSlider.value)
+        if abs(v - 1.0) < 0.05 {
+            v = 1.0
+            boostSlider.value = 1.0
+        }
+        setBoost(v)
+    }
+
+    @objc private func resetBoost() {
+        boostSlider.value = 1.0
+        setBoost(1.0)
+    }
+
+    private func boostValue(for tab: Tab) -> Double {
+        guard let host = tab.host else { return 1.0 }
+        return Store.shared.boostByHost[host] ?? 1.0
+    }
+
+    private func setBoost(_ value: Double) {
+        boostLabel.text = "Volume boost: \(Int((value * 100).rounded()))%"
+        if let host = activeTab.host {
+            var map = Store.shared.boostByHost
+            if value == 1.0 { map.removeValue(forKey: host) } else { map[host] = value }
+            Store.shared.boostByHost = map
+        }
+        pushState(to: activeTab, reportFailure: true)
+    }
+
+    private func syncBoostUI() {
+        guard tabs.indices.contains(activeIndex) else { return }
+        let v = boostValue(for: activeTab)
+        boostSlider.value = Float(v)
+        boostLabel.text = "Volume boost: \(Int((v * 100).rounded()))%"
+    }
+
+    private func pushState(to tab: Tab, reportFailure: Bool) {
+        let b = boostValue(for: tab)
+        let js = "window.__setState ? window.__setState(\(b), \(muted)) : 'none'"
+        for entry in tab.frames.values {
+            tab.webView?.evaluateJavaScript(js, in: entry.frame, in: .page) { [weak self] result in
+                guard reportFailure, let self = self else { return }
+                if case .success(let value) = result, let s = value as? String, s == "noboost" {
+                    if Date().timeIntervalSince(self.lastNoBoostToast) > 3 {
+                        self.lastNoBoostToast = Date()
+                        self.toast("Boost isn't available for this video")
+                    }
+                }
+            }
         }
     }
 
-    // MARK: - WKNavigationDelegate / WKUIDelegate
+    // MARK: - App lifecycle
 
-    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        frames.removeAll()
+    @objc private func appWillResignActive() {
+        guard Store.shared.autoPiPEnabled, presentedViewController == nil else { return }
+        triggerPiP(onlyPlaying: true)
     }
 
-    func webView(_ webView: WKWebView,
-                 createWebViewWith configuration: WKWebViewConfiguration,
-                 for navigationAction: WKNavigationAction,
-                 windowFeatures: WKWindowFeatures) -> WKWebView? {
-        // Only follow real link taps; ignore script-opened popups/ads.
-        if navigationAction.targetFrame == nil,
-           navigationAction.navigationType == .linkActivated {
-            webView.load(navigationAction.request)
-        }
-        return nil
+    @objc private func appDidEnterBackground() {
+        saveSession()
     }
 
-    // MARK: - Tiny toast
+    // MARK: - Toast
 
     private func toast(_ text: String) {
         let label = UILabel()
@@ -287,5 +617,154 @@ final class BrowserViewController: UIViewController,
         }, completion: { _ in
             label.removeFromSuperview()
         })
+    }
+}
+
+// MARK: - Text field
+
+extension BrowserViewController: UITextFieldDelegate {
+    func textFieldDidBeginEditing(_ textField: UITextField) {
+        boostPanel.isHidden = true
+        textField.textAlignment = .left
+        textField.text = currentURLString
+        DispatchQueue.main.async { textField.selectAll(nil) }
+    }
+
+    func textFieldDidEndEditing(_ textField: UITextField) {
+        textField.textAlignment = .center
+        updateURLField()
+    }
+
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        textField.resignFirstResponder()
+        navigate(to: textField.text ?? "")
+        return true
+    }
+}
+
+// MARK: - Script messages (video reports from every frame)
+
+extension BrowserViewController: WKScriptMessageHandler {
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        guard message.name == "frameinfo",
+              let body = message.body as? [String: Any],
+              let wv = message.webView,
+              let tab = tabs.first(where: { $0.webView === wv }) else { return }
+
+        let videos = body["videos"] as? Int ?? 0
+        let playing = body["playing"] as? Int ?? 0
+        let frame = message.frameInfo
+        let key = "\(frame.isMainFrame)|\(frame.request.url?.absoluteString ?? "")"
+
+        if videos > 0 {
+            tab.frames[key] = Tab.FrameEntry(frame: frame, videos: videos, playing: playing)
+            let b = boostValue(for: tab)
+            if b != 1.0 || muted {
+                let js = "window.__setState ? window.__setState(\(b), \(muted)) : 'none'"
+                wv.evaluateJavaScript(js, in: frame, in: .page) { _ in }
+            }
+        } else {
+            tab.frames.removeValue(forKey: key)
+        }
+    }
+}
+
+// MARK: - Navigation & UI delegates
+
+extension BrowserViewController: WKNavigationDelegate, WKUIDelegate {
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        tabs.first(where: { $0.webView === webView })?.frames.removeAll()
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        webView.scrollView.refreshControl?.endRefreshing()
+        guard let tab = tabs.first(where: { $0.webView === webView }) else { return }
+        if let url = webView.url?.absoluteString, url.hasPrefix("http") {
+            Store.shared.addHistory(title: webView.title ?? url, url: url)
+        }
+        if isActive(tab) { syncBoostUI() }
+        saveSession()
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        webView.scrollView.refreshControl?.endRefreshing()
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+                 withError error: Error) {
+        webView.scrollView.refreshControl?.endRefreshing()
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        webView.reload()
+    }
+
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url, let scheme = url.scheme?.lowercased() else {
+            decisionHandler(.allow)
+            return
+        }
+        if ["http", "https", "about", "blob", "data", "file", "javascript"].contains(scheme) {
+            decisionHandler(.allow)
+            return
+        }
+        // Block app-store / deep-link hijacks; allow only real taps on tel/mail/sms.
+        if navigationAction.navigationType == .linkActivated,
+           ["tel", "mailto", "sms"].contains(scheme) {
+            UIApplication.shared.open(url)
+        }
+        decisionHandler(.cancel)
+    }
+
+    func webView(_ webView: WKWebView,
+                 createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction,
+                 windowFeatures: WKWindowFeatures) -> WKWebView? {
+        // Real link taps (target=_blank) open in a new tab; script popups are dropped.
+        if navigationAction.targetFrame == nil,
+           navigationAction.navigationType == .linkActivated,
+           let url = navigationAction.request.url {
+            newTab(urlString: url.absoluteString)
+        }
+        return nil
+    }
+}
+
+// MARK: - Tab switcher
+
+extension BrowserViewController: TabSwitcherDelegate {
+    var switcherTabs: [Tab] { tabs }
+    var switcherActiveIndex: Int { activeIndex }
+
+    func switcherDidSelect(_ index: Int) {
+        guard tabs.indices.contains(index) else { return }
+        activeIndex = index
+        showActiveTab()
+    }
+
+    func switcherDidClose(_ index: Int) {
+        guard tabs.indices.contains(index) else { return }
+        let closed = tabs.remove(at: index)
+        closed.webView?.stopLoading()
+        closed.webView?.removeFromSuperview()
+        closed.observations.removeAll()
+
+        if tabs.isEmpty {
+            tabs = [Tab(urlString: Store.shared.homeURL)]
+            activeIndex = 0
+        } else if index < activeIndex {
+            activeIndex -= 1
+        } else if index == activeIndex {
+            activeIndex = min(activeIndex, tabs.count - 1)
+        }
+        showActiveTab()
+    }
+
+    func switcherDidRequestNewTab() {
+        newTab()
     }
 }

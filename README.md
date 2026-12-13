@@ -12,7 +12,8 @@ keep it playing next to other apps' audio.
 - **Popup + ad blocker** (blocks known ad networks, script popups, app-store hijacks)
 - **Mute** button for the video
 - **Volume boost** slider (0-300%), remembered per website
-- **Home page** (… menu > Set Current Page as Home)
+- **Home screen** with Google search, recent sites, bookmarks and quick links
+  (… menu > Go Home; "Set Current Page as Home" still works)
 - **Remembers everything**: open tabs, active tab, boost per site, mute,
   home page, settings, bookmarks, history
 - Pull down to refresh, tap link target=_blank opens a new tab

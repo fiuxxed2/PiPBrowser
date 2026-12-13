@@ -20,11 +20,14 @@ final class BrowserViewController: UIViewController {
     private let urlField = UITextField()
     private let progressView = UIProgressView(progressViewStyle: .bar)
     private let container = UIView()
-    private let toolbar = UIToolbar()
+    private let toolbar = UIStackView()
+    private let backButton = UIButton(type: .system)
+    private let forwardButton = UIButton(type: .system)
     private let tabsButton = UIButton(type: .system)
-    private var backItem: UIBarButtonItem!
-    private var forwardItem: UIBarButtonItem!
-    private var muteItem: UIBarButtonItem!
+    private let boostButton = UIButton(type: .system)
+    private let muteButton = UIButton(type: .system)
+    private let pipButton = UIButton(type: .system)
+    private let moreButton = UIButton(type: .system)
 
     private let boostPanel = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
     private let boostSlider = UISlider()
@@ -112,37 +115,7 @@ final class BrowserViewController: UIViewController {
 
         progressView.isHidden = true
 
-        // Bottom toolbar
-        backItem = UIBarButtonItem(image: UIImage(systemName: "chevron.backward"),
-                                   style: .plain, target: self, action: #selector(goBack))
-        forwardItem = UIBarButtonItem(image: UIImage(systemName: "chevron.forward"),
-                                      style: .plain, target: self, action: #selector(goForward))
-
-        tabsButton.setTitle("1", for: .normal)
-        tabsButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .bold)
-        tabsButton.layer.borderWidth = 1.6
-        tabsButton.layer.borderColor = UIColor.systemBlue.cgColor
-        tabsButton.layer.cornerRadius = 7
-        tabsButton.translatesAutoresizingMaskIntoConstraints = false
-        tabsButton.widthAnchor.constraint(equalToConstant: 28).isActive = true
-        tabsButton.heightAnchor.constraint(equalToConstant: 28).isActive = true
-        tabsButton.addTarget(self, action: #selector(showTabs), for: .touchUpInside)
-        let tabsItem = UIBarButtonItem(customView: tabsButton)
-
-        let boostItem = UIBarButtonItem(image: UIImage(systemName: "slider.horizontal.3"),
-                                        style: .plain, target: self, action: #selector(toggleBoostPanel))
-        muteItem = UIBarButtonItem(image: muteImage(), style: .plain,
-                                   target: self, action: #selector(toggleMute))
-        let pipItem = UIBarButtonItem(title: "PiP", style: .done,
-                                      target: self, action: #selector(pipTapped))
-        let moreItem = UIBarButtonItem(image: UIImage(systemName: "ellipsis.circle"),
-                                       menu: makeMenu())
-
-        func flex() -> UIBarButtonItem {
-            UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil)
-        }
-        toolbar.items = [backItem, flex(), forwardItem, flex(), tabsItem, flex(),
-                         boostItem, flex(), muteItem, flex(), pipItem, flex(), moreItem]
+        buildToolbar()
 
         // Boost panel
         boostPanel.layer.cornerRadius = 16
@@ -200,14 +173,50 @@ final class BrowserViewController: UIViewController {
             container.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             container.bottomAnchor.constraint(equalTo: toolbar.topAnchor),
 
-            toolbar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            toolbar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            toolbar.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 8),
+            toolbar.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -8),
             toolbar.bottomAnchor.constraint(equalTo: g.bottomAnchor),
+            toolbar.heightAnchor.constraint(equalToConstant: 52),
 
             boostPanel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             boostPanel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
             boostPanel.bottomAnchor.constraint(equalTo: toolbar.topAnchor, constant: -8)
         ])
+    }
+
+    /// Seven buttons that always share the width equally, on any screen or rotation.
+    private func buildToolbar() {
+        func setUp(_ button: UIButton, _ symbol: String, _ action: Selector) {
+            button.setImage(UIImage(systemName: symbol), for: .normal)
+            button.addTarget(self, action: action, for: .touchUpInside)
+        }
+        setUp(backButton, "chevron.backward", #selector(goBack))
+        setUp(forwardButton, "chevron.forward", #selector(goForward))
+        setUp(tabsButton, "1.square", #selector(showTabs))
+        setUp(boostButton, "slider.horizontal.3", #selector(toggleBoostPanel))
+        muteButton.setImage(muteImage(), for: .normal)
+        muteButton.addTarget(self, action: #selector(toggleMute), for: .touchUpInside)
+
+        pipButton.setTitle("PiP", for: .normal)
+        pipButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .bold)
+        pipButton.setTitleColor(.white, for: .normal)
+        pipButton.backgroundColor = .systemBlue
+        pipButton.layer.cornerRadius = 17
+        pipButton.addTarget(self, action: #selector(pipTapped), for: .touchUpInside)
+
+        moreButton.setImage(UIImage(systemName: "ellipsis.circle"), for: .normal)
+        moreButton.menu = makeMenu()
+        moreButton.showsMenuAsPrimaryAction = true
+
+        toolbar.axis = .horizontal
+        toolbar.distribution = .fillEqually
+        toolbar.alignment = .center
+        toolbar.spacing = 4
+        for button in [backButton, forwardButton, tabsButton, boostButton,
+                       muteButton, pipButton, moreButton] {
+            button.heightAnchor.constraint(equalToConstant: button === pipButton ? 34 : 44).isActive = true
+            toolbar.addArrangedSubview(button)
+        }
     }
 
     private func muteImage() -> UIImage? {
@@ -273,6 +282,7 @@ final class BrowserViewController: UIViewController {
     private func toggleBookmark() {
         var list = Store.shared.bookmarks
         let url = currentURLString
+        guard !HomePage.isHome(url) else { return }
         if let i = list.firstIndex(where: { $0.url == url }) {
             list.remove(at: i)
             toast("Bookmark removed")
@@ -333,6 +343,7 @@ final class BrowserViewController: UIViewController {
         config.mediaTypesRequiringUserActionForPlayback = []
         config.applicationNameForUserAgent = "Version/17.0 Mobile/15E148 Safari/604.1"
         config.userContentController = contentController
+        config.setURLSchemeHandler(HomePage(), forURLScheme: HomePage.scheme)
         return config
     }
 
@@ -397,6 +408,7 @@ final class BrowserViewController: UIViewController {
             wv.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             wv.bottomAnchor.constraint(equalTo: container.bottomAnchor)
         ])
+        if !wv.isLoading, HomePage.isHome(wv.url?.absoluteString ?? "") { wv.reload() }
         progressView.isHidden = wv.estimatedProgress >= 1
         progressView.setProgress(Float(wv.estimatedProgress), animated: false)
         boostPanel.isHidden = true
@@ -405,16 +417,18 @@ final class BrowserViewController: UIViewController {
     }
 
     private func refreshChrome() {
-        tabsButton.setTitle("\(tabs.count)", for: .normal)
+        let countIcon = UIImage(systemName: "\(tabs.count).square")
+            ?? UIImage(systemName: "square.on.square")
+        tabsButton.setImage(countIcon, for: .normal)
         updateURLField()
         updateNavButtons()
         syncBoostUI()
-        muteItem.image = muteImage()
+        muteButton.setImage(muteImage(), for: .normal)
     }
 
     private func updateNavButtons() {
-        backItem.isEnabled = activeTab.webView?.canGoBack ?? false
-        forwardItem.isEnabled = activeTab.webView?.canGoForward ?? false
+        backButton.isEnabled = activeTab.webView?.canGoBack ?? false
+        forwardButton.isEnabled = activeTab.webView?.canGoForward ?? false
     }
 
     private func displayString(for s: String) -> String {
@@ -424,7 +438,8 @@ final class BrowserViewController: UIViewController {
 
     private func updateURLField() {
         guard !urlField.isEditing else { return }
-        urlField.text = displayString(for: currentURLString)
+        let current = currentURLString
+        urlField.text = HomePage.isHome(current) ? "" : displayString(for: current)
     }
 
     // MARK: - Navigation
@@ -434,13 +449,13 @@ final class BrowserViewController: UIViewController {
         guard !t.isEmpty else { return }
 
         var url: URL?
-        if t.hasPrefix("http://") || t.hasPrefix("https://") {
+        if t.hasPrefix("http://") || t.hasPrefix("https://") || HomePage.isHome(t) {
             url = URL(string: t)
         } else if t.contains(".") && !t.contains(" ") {
             url = URL(string: "https://" + t)
         }
         if url == nil {
-            var c = URLComponents(string: "https://duckduckgo.com/")!
+            var c = URLComponents(string: "https://www.google.com/search")!
             c.queryItems = [URLQueryItem(name: "q", value: t)]
             url = c.url
         }
@@ -521,7 +536,7 @@ final class BrowserViewController: UIViewController {
     @objc private func toggleMute() {
         muted.toggle()
         Store.shared.muted = muted
-        muteItem.image = muteImage()
+        muteButton.setImage(muteImage(), for: .normal)
         pushState(to: activeTab, reportFailure: false)
         toast(muted ? "Video muted" : "Video unmuted")
     }
@@ -626,7 +641,8 @@ extension BrowserViewController: UITextFieldDelegate {
     func textFieldDidBeginEditing(_ textField: UITextField) {
         boostPanel.isHidden = true
         textField.textAlignment = .left
-        textField.text = currentURLString
+        let current = currentURLString
+        textField.text = HomePage.isHome(current) ? "" : current
         DispatchQueue.main.async { textField.selectAll(nil) }
     }
 
@@ -636,8 +652,10 @@ extension BrowserViewController: UITextFieldDelegate {
     }
 
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        // Read the text first: closing the keyboard puts the current page's name back.
+        let typed = textField.text ?? ""
         textField.resignFirstResponder()
-        navigate(to: textField.text ?? "")
+        navigate(to: typed)
         return true
     }
 }
@@ -695,6 +713,9 @@ extension BrowserViewController: WKNavigationDelegate, WKUIDelegate {
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
                  withError error: Error) {
         webView.scrollView.refreshControl?.endRefreshing()
+        let code = (error as NSError).code
+        // -999 = cancelled, 102 = interrupted on purpose. Neither is a real failure.
+        if code != NSURLErrorCancelled && code != 102 { toast("Couldn't open that page") }
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -708,7 +729,7 @@ extension BrowserViewController: WKNavigationDelegate, WKUIDelegate {
             decisionHandler(.allow)
             return
         }
-        if ["http", "https", "about", "blob", "data", "file", "javascript"].contains(scheme) {
+        if [HomePage.scheme, "http", "https", "about", "blob", "data", "file", "javascript"].contains(scheme) {
             decisionHandler(.allow)
             return
         }

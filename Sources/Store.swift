@@ -59,7 +59,7 @@ final class Store {
     }
 
     var homeURL: String {
-        get { defaults.string(forKey: "homeURL") ?? "https://www.google.com" }
+        get { defaults.string(forKey: "homeURL") ?? HomePage.address }
         set { defaults.set(newValue, forKey: "homeURL") }
     }
 

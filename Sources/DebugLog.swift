@@ -27,7 +27,7 @@ enum DebugLog {
 
     static var report: String {
         let mode = ["Mix", "Quieter", "Normal"][Store.shared.audioMode]
-        let header = "iOS \(UIDevice.current.systemVersion) | mode=\(mode) | autoResume=\(Store.shared.autoResume)"
+        let header = "build v7 | iOS \(UIDevice.current.systemVersion) | mode=\(mode) | autoResume=\(Store.shared.autoResume)"
         return ([header] + lines).joined(separator: "\n")
     }
 }

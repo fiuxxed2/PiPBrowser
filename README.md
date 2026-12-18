@@ -21,10 +21,19 @@ keep it playing next to other apps' audio.
 - **Other apps** switch (volume panel): Mix / Quieter / Normal. Uses the web
   Audio Session API (iOS 16.4+). Experimental. Mix and Quieter may follow the
   silent switch.
-- Volume boost does not work on HLS streams (a WebKit limitation).
+- Volume boost uses Web Audio, which WebKit can't apply to YouTube-style (MediaSource) or HLS video.
+  For those the app tries an experimental stream-capture path and switches it off with a toast if the
+  audio comes out silent. Check the Debug Log lines starting with "boost:".
+- **YouTube ad blocker** (part of the Ad & Popup Blocker switch): strips ad data from YouTube's
+  player requests, skips ads that still play and hides ad slots. Best effort: YouTube changes often.
 
 - **Debug Log** (… menu): records play, pause and PiP events. Tap Copy to share
   it. Has an optional auto-resume switch.
+
+- **Extensions** (… menu > Extensions shows what loaded). Uses WebKit's web extension support, so the
+  app now needs iOS 18.4 or newer. Every folder inside `Extensions/` is loaded at launch. The build
+  downloads uBlock Origin Lite (the Chrome/MV3 release) from its official GitHub releases into
+  `Extensions/uBOLite`. If that step fails the app still builds, just without it.
 
 ## Build the IPA (no Mac needed)
 

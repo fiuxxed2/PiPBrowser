@@ -21,6 +21,12 @@ enum AdBlock {
         "go.oclasrv.com", "ad-maven.com", "admaven.com", "betteradsystem.com"
     ]
 
+    /// YouTube's own ad requests (the ads themselves are removed by WebScripts.youtubeAds).
+    static let youtubeAdPaths: [String] = [
+        "youtube\\.com/pagead/", "youtube\\.com/api/stats/ads",
+        "youtube\\.com/ptracking", "youtube\\.com/get_midroll"
+    ]
+
     static let hideSelectors: [String] = [
         ".adsbygoogle", "ins.adsbygoogle", "[id^='google_ads']",
         "[id^='div-gpt-ad']", ".ad-slot", ".ad-banner", ".advertisement",
@@ -33,6 +39,12 @@ enum AdBlock {
             let escaped = domain.replacingOccurrences(of: ".", with: "\\.")
             rules.append([
                 "trigger": ["url-filter": "^[^:]+://+([^:/]+\\.)?\(escaped)[/:]"],
+                "action": ["type": "block"]
+            ])
+        }
+        for path in youtubeAdPaths {
+            rules.append([
+                "trigger": ["url-filter": path],
                 "action": ["type": "block"]
             ])
         }

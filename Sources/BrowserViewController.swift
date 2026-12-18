@@ -9,6 +9,7 @@ final class BrowserViewController: UIViewController {
     private var tabs: [Tab] = [Tab(urlString: "")]
     private var activeIndex = 0
     private var activeTab: Tab { tabs[activeIndex] }
+    private var lastActivatedTab: Tab?
 
     private let contentController = WKUserContentController()
     private var adRuleList: WKContentRuleList?
@@ -52,8 +53,17 @@ final class BrowserViewController: UIViewController {
         nc.addObserver(self, selector: #selector(appDidEnterBackground),
                        name: UIApplication.didEnterBackgroundNotification, object: nil)
 
-        setupAdBlock { [weak self] in
-            self?.restoreSession()
+        let extensions = ExtensionManager.shared
+        extensions.tabsProvider = { [weak self] in self?.tabs ?? [] }
+        extensions.activeTabProvider = { [weak self] in
+            guard let self = self, self.tabs.indices.contains(self.activeIndex) else { return nil }
+            return self.activeTab
+        }
+
+        setupAdBlock {
+            extensions.loadAll { [weak self] in
+                self?.restoreSession()
+            }
         }
     }
 
@@ -67,6 +77,9 @@ final class BrowserViewController: UIViewController {
                                                      forMainFrameOnly: false))
         if Store.shared.adBlockEnabled {
             contentController.addUserScript(WKUserScript(source: WebScripts.popupBlocker,
+                                                         injectionTime: .atDocumentStart,
+                                                         forMainFrameOnly: false))
+            contentController.addUserScript(WKUserScript(source: WebScripts.youtubeAds,
                                                          injectionTime: .atDocumentStart,
                                                          forMainFrameOnly: false))
         }
@@ -304,6 +317,11 @@ final class BrowserViewController: UIViewController {
             self?.toast(Store.shared.autoPiPEnabled ? "Auto-PiP on" : "Auto-PiP off")
         }
 
+        let extensionsItem = UIAction(title: "Extensions",
+                                      image: UIImage(systemName: "puzzlepiece.extension")) { [weak self] _ in
+            self?.showExtensions()
+        }
+
         let debug = UIAction(title: "Debug Log",
                              image: UIImage(systemName: "ladybug")) { [weak self] _ in
             self?.present(UINavigationController(rootViewController: DebugLogViewController()),
@@ -313,8 +331,17 @@ final class BrowserViewController: UIViewController {
         return [
             UIMenu(options: .displayInline, children: [bookmark, library]),
             UIMenu(options: .displayInline, children: [newTabAction, home, setHome]),
-            UIMenu(options: .displayInline, children: [embed, adBlock, autoPiP, debug])
+            UIMenu(options: .displayInline, children: [embed, adBlock, autoPiP, extensionsItem, debug])
         ]
+    }
+
+    private func showExtensions() {
+        let lines = ExtensionManager.shared.report
+        let alert = UIAlertController(title: "Extensions",
+                                      message: lines.isEmpty ? "None loaded." : lines.joined(separator: "\n"),
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        present(alert, animated: true)
     }
 
     private func toggleBookmark() {
@@ -381,6 +408,7 @@ final class BrowserViewController: UIViewController {
         config.mediaTypesRequiringUserActionForPlayback = []
         config.applicationNameForUserAgent = "Version/17.0 Mobile/15E148 Safari/604.1"
         config.userContentController = contentController
+        config.webExtensionController = ExtensionManager.shared.controller
         config.setURLSchemeHandler(HomePage(), forURLScheme: HomePage.scheme)
         return config
     }
@@ -399,6 +427,7 @@ final class BrowserViewController: UIViewController {
 
         tab.webView = wv
         observe(tab, wv)
+        ExtensionManager.shared.tabOpened(tab)
         if let url = tab.pendingURL {
             wv.load(URLRequest(url: url))
             tab.pendingURL = nil
@@ -438,6 +467,9 @@ final class BrowserViewController: UIViewController {
     private func showActiveTab() {
         container.subviews.forEach { $0.removeFromSuperview() }
         let wv = ensureWebView(for: activeTab)
+        let previous = lastActivatedTab.flatMap { p in tabs.contains(where: { $0 === p }) ? p : nil }
+        lastActivatedTab = activeTab
+        ExtensionManager.shared.tabActivated(activeTab, previous: previous === activeTab ? nil : previous)
         wv.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(wv)
         NSLayoutConstraint.activate([
@@ -641,6 +673,10 @@ final class BrowserViewController: UIViewController {
 
     private func handleVideoEvent(_ text: String, from message: WKScriptMessage) {
         DebugLog.add(text)
+        if text.hasPrefix("boost-failed") {
+            toast("Boost isn't available for this video")
+            return
+        }
         guard text.hasPrefix("pause"), Store.shared.autoResume,
               UIApplication.shared.applicationState != .active,
               Date().timeIntervalSince(lastResume) > 10,
@@ -838,6 +874,7 @@ extension BrowserViewController: TabSwitcherDelegate {
     func switcherDidClose(_ index: Int) {
         guard tabs.indices.contains(index) else { return }
         let closed = tabs.remove(at: index)
+        ExtensionManager.shared.tabClosed(closed)
         closed.webView?.stopLoading()
         closed.webView?.removeFromSuperview()
         closed.observations.removeAll()

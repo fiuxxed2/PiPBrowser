@@ -11,6 +11,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Download uBlock Origin Lite (the Chrome version, from its official releases)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dl tmp Extensions/uBOLite
+          gh release download --repo uBlockOrigin/uBOL-home --pattern '*chromium.zip' --dir dl
+          unzip -q dl/*chromium.zip -d tmp
+          MANIFEST=$(find tmp -maxdepth 3 -name manifest.json | head -1)
+          cp -R "$(dirname "$MANIFEST")/." Extensions/uBOLite/
+          ls Extensions/uBOLite | head -20
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
@@ -19,6 +31,7 @@ jobs:
 
       - name: Build (unsigned)
         run: |
+          set -o pipefail
           xcodebuild \
             -project PiPBrowser.xcodeproj \
             -scheme PiPBrowser \
@@ -28,7 +41,14 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build
+            build 2>&1 | tee build.log
+
+      - name: Show build errors
+        if: failure()
+        run: |
+          grep -E "error:" build.log | sort -u | head -15 | while IFS= read -r line; do
+            echo "::error::${line}"
+          done
 
       - name: Package IPA
         run: |
